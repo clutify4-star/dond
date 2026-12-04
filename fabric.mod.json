@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "gamblerbetter",
+  "version": "${version}",
+  "name": "Gambler Better",
+  "description": "Client-side /pay tracker with sessions, loss limits, per-player ledger, HUD and CSV export.",
+  "environment": "client",
+  "entrypoints": { "client": ["com.gamblerbetter.GamblerBetter"] },
+  "depends": { "fabricloader": ">=0.19.5", "minecraft": ">=26.3", "java": ">=25", "fabric-api": "*" }
+}

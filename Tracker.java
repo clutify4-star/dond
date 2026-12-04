@@ -1,108 +1,84 @@
-package com.donutgambler;
+package com.gamblerbetter;
 
-import net.minecraft.network.chat.Component;
+import com.google.gson.*;
+import net.fabricmc.loader.api.FabricLoader;
+import java.nio.file.*;
+import java.util.*;
+import java.util.regex.*;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
-/**
- * Reads server (system) messages and turns blackjack results into stats.
- * Only GAME messages count, not player chat, so another player can't fake a "you won" line.
- */
-public final class Tracker {
-    private static Pattern win, loss, push;
-    private static String lastText = "";
-    private static long lastTime;
-
-    /** Last few messages seen, for /gl last (helps you copy the real win/loss wording). */
-    public static final Deque<String> RECENT = new ArrayDeque<>();
-
-    public static void recompile() {
-        Cfg c = Cfg.INSTANCE;
-        win = safe(c.winRegex);
-        loss = safe(c.lossRegex);
-        push = safe(c.pushRegex);
+public class Tracker {
+    public static class Tx { public long t; public String player; public double amount; /* +in / -out */ }
+    public static class Data {
+        public List<Tx> history = new ArrayList<>();
+        public Map<String, Double> ledger = new HashMap<>();
+        public double allTimeNet = 0;
     }
 
-    private static Pattern safe(String r) {
-        try { return Pattern.compile(r); } catch (Exception e) { return null; }
+    final Config cfg;
+    Data data = new Data();
+    public double sessionIn, sessionOut;
+    public int streak; // +wins / -losses in a row (a "win" = you received money)
+    public long lastPay = 0;
+    Pattern recv, sent;
+    static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    public Tracker(Config cfg) { this.cfg = cfg; compile(); load(); }
+
+    public void compile() {
+        try { recv = Pattern.compile(cfg.receivedRegex); sent = Pattern.compile(cfg.sentRegex); }
+        catch (PatternSyntaxException e) { recv = Pattern.compile("$^"); sent = recv; }
     }
 
-    public static void onGameMessage(Component message, boolean overlay) {
-        if (overlay) return; // action bar spam
-        String text = message.getString();
+    static Path file() { return FabricLoader.getInstance().getConfigDir().resolve("gambler-better-data.json"); }
+    void load() { try { if (Files.exists(file())) data = GSON.fromJson(Files.readString(file()), Data.class); } catch (Exception ignored) {} }
+    void save() { try { Files.writeString(file(), GSON.toJson(data)); } catch (Exception ignored) {} }
 
-        long now = System.currentTimeMillis();
-        if (text.equals(lastText) && now - lastTime < 750) return; // duplicate line
-        lastText = text;
-        lastTime = now;
+    public double sessionNet() { return sessionIn - sessionOut; }
 
-        RECENT.addLast(text);
-        while (RECENT.size() > 10) RECENT.removeFirst();
-
-        Matcher m;
-        if (win != null && (m = win.matcher(text)).find() && m.groupCount() >= 1) {
-            record("WIN", parse(m.group(1)));
-        } else if (loss != null && (m = loss.matcher(text)).find() && m.groupCount() >= 1) {
-            record("LOSS", parse(m.group(1)));
-        } else if (push != null && push.matcher(text).find()) {
-            record("PUSH", 0);
-        }
-    }
-
-    /** "1.5k" -> 1500, "250,000" -> 250000, "2M" -> 2000000. */
-    static long parse(String s) {
-        s = s.replace(",", "").replace("$", "").trim().toLowerCase();
+    public static double parseAmount(String s) {
+        s = s.replace(",", "").trim();
         double mult = 1;
-        if (s.endsWith("k")) { mult = 1e3; s = s.substring(0, s.length() - 1); }
-        else if (s.endsWith("m")) { mult = 1e6; s = s.substring(0, s.length() - 1); }
-        else if (s.endsWith("b")) { mult = 1e9; s = s.substring(0, s.length() - 1); }
-        try { return Math.round(Double.parseDouble(s) * mult); } catch (Exception e) { return 0; }
+        char c = Character.toLowerCase(s.charAt(s.length() - 1));
+        if (c == 'k') mult = 1e3; else if (c == 'm') mult = 1e6; else if (c == 'b') mult = 1e9;
+        if (mult != 1) s = s.substring(0, s.length() - 1);
+        return Double.parseDouble(s) * mult;
     }
 
-    private static void record(String result, long amount) {
-        Cfg c = Cfg.INSTANCE;
-        switch (result) {
-            case "WIN" -> {
-                c.wins++;
-                c.totalNet += amount;
-                c.sessionNet += amount;
-                c.biggestWin = Math.max(c.biggestWin, amount);
-                c.streak = c.streak > 0 ? c.streak + 1 : 1;
-                c.bestWinStreak = Math.max(c.bestWinStreak, c.streak);
-                Aura.burst = 30;
-            }
-            case "LOSS" -> {
-                c.losses++;
-                c.totalNet -= amount;
-                c.sessionNet -= amount;
-                c.biggestLoss = Math.max(c.biggestLoss, amount);
-                c.streak = c.streak < 0 ? c.streak - 1 : -1;
-            }
-            default -> c.pushes++;
-        }
-        Cfg.Entry e = new Cfg.Entry();
-        e.result = result;
-        e.amount = amount;
-        e.time = System.currentTimeMillis();
-        c.history.add(e);
-        while (c.history.size() > 500) c.history.remove(0);
-        c.save();
+    public static String fmt(double v) {
+        double a = Math.abs(v); String sign = v < 0 ? "-" : "";
+        if (a >= 1e9) return String.format("%s%.2fB", sign, a / 1e9);
+        if (a >= 1e6) return String.format("%s%.2fM", sign, a / 1e6);
+        if (a >= 1e3) return String.format("%s%.1fK", sign, a / 1e3);
+        return String.format("%s%.0f", sign, a);
     }
 
-    /** 1500 -> "1.5K", no sign. */
-    public static String money(long v) {
-        long a = Math.abs(v);
-        if (a >= 1_000_000_000L) return String.format("%.2fB", a / 1e9);
-        if (a >= 1_000_000L) return String.format("%.2fM", a / 1e6);
-        if (a >= 1_000L) return String.format("%.1fK", a / 1e3);
-        return Long.toString(a);
+    /** Feed every chat line here. */
+    public void onChat(String line) {
+        try {
+            Matcher m = recv.matcher(line);
+            if (m.find()) { record(m.group(1), parseAmount(m.group(2))); return; }
+            m = sent.matcher(line);
+            if (m.find()) record(m.group(1), -parseAmount(m.group(2)));
+        } catch (Exception ignored) {}
     }
 
-    /** With sign: +1.5K / -300. */
-    public static String fmt(long v) {
-        return (v < 0 ? "-" : "+") + money(v);
+    void record(String player, double amount) {
+        Tx t = new Tx(); t.t = System.currentTimeMillis(); t.player = player; t.amount = amount;
+        data.history.add(t);
+        data.ledger.merge(player, amount, Double::sum);
+        data.allTimeNet += amount;
+        if (amount > 0) { sessionIn += amount; streak = streak > 0 ? streak + 1 : 1; }
+        else { sessionOut += -amount; streak = streak < 0 ? streak - 1 : -1; }
+        save();
+    }
+
+    public void resetSession() { sessionIn = sessionOut = 0; streak = 0; }
+
+    public String exportCsv() throws Exception {
+        Path out = FabricLoader.getInstance().getConfigDir().resolve("gambler-better-export.csv");
+        StringBuilder sb = new StringBuilder("timestamp,player,amount\n");
+        for (Tx t : data.history) sb.append(t.t).append(',').append(t.player).append(',').append(t.amount).append('\n');
+        Files.writeString(out, sb.toString());
+        return out.toString();
     }
 }
